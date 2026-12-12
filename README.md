@@ -18,3 +18,7 @@ A GitHub-contribution-style heatmap of every SZLHOLDINGS model release, per fami
 - Click a cell to list that month's releases; click a model to open its card
 
 Doctrine: receipts-first, fail-closed. Display only; authoritative records live in the estate wave-logs. Built LAP149 (2026-12-08), Fahlgren deep-study lap. Source mirrored to GitHub szl-holdings/szl-brand.
+
+
+---
+Governance: SZLHOLDINGS estate asset, provenance-governed (measured truth doctrine).
