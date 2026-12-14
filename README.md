@@ -22,3 +22,14 @@ Doctrine: receipts-first, fail-closed. Display only; authoritative records live 
 
 ---
 Governance: SZLHOLDINGS estate asset, provenance-governed (measured truth doctrine).
+
+## Scope and data boundary
+
+The repository renders model release data from the live Hugging Face Hub API for author SZLHOLDINGS. It is display only; authoritative records live in the estate wave-logs. No non-clinical, no PHI, no patient data, or synthetic-only boundary is stated; these properties are UNKNOWN.
+
+## What this is NOT
+
+- It is not an authoritative record; authoritative records live in the estate wave-logs.
+- It does not fabricate cells or numbers; failures produce a visible error state.
+- It does not use a server or stale cache; data is fetched client-side from the live Hugging Face Hub API.
+- It is not a full-history view; columns cover the last 18 months, and rows are limited to the top 24 model families by release count.
