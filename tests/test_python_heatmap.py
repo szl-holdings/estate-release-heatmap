@@ -3,6 +3,7 @@ import threading
 import unittest
 from datetime import datetime, timezone, timedelta
 from email.message import Message
+from email.utils import format_datetime
 from hashlib import sha256
 from io import BytesIO
 from unittest.mock import patch
@@ -13,7 +14,7 @@ from wsgiref.simple_server import make_server
 from wsgiref.util import setup_testing_defaults
 
 from python_heatmap import (Cache, ORG, PARAMS, TTL, URL, Unavailable, canonical,
-                            checked_url, collect, fetch, make_app, next_url, parse_date, snapshot)
+                            checked_url, collect, fetch, make_app, next_url, parse_date, retry_after_seconds, snapshot)
 
 NOW = datetime(2026, 12, 1, 0, 15, tzinfo=timezone.utc)
 BASE = "https://huggingface.co/api/models?"
@@ -187,6 +188,108 @@ class FetchDeadlineTest(unittest.TestCase):
             self.assertTrue(body.closed)
 
 
+class RetryAfterTest(unittest.TestCase):
+    def test_retry_after_delta_and_http_date(self):
+        future = format_datetime(NOW + timedelta(seconds=121), usegmt=True)
+        past = format_datetime(NOW - timedelta(seconds=1), usegmt=True)
+        for value, expected in (("120", 120), ("0", 0), (" \t120\t ", 120),
+                                ("9" * 11, 99999999999), (future, 121), (past, 0),
+                                (format_datetime(NOW, usegmt=True), 0)):
+            with self.subTest(value=value):
+                self.assertEqual(retry_after_seconds(value, NOW), expected)
+        self.assertEqual(retry_after_seconds(future, NOW + timedelta(microseconds=1)), 121)
+        offset = timezone(timedelta(hours=-5))
+        self.assertEqual(retry_after_seconds(future, NOW.astimezone(offset)), 121)
+
+    def test_retry_after_obsolete_http_dates(self):
+        # Legacy HTTP-date forms are GMT too, including timezone-less asctime.
+        self.assertEqual(retry_after_seconds("Tuesday, 01-Dec-26 00:17:00 GMT", NOW), 120)
+        self.assertEqual(retry_after_seconds("Tue Dec  1 00:17:00 2026", NOW), 120)
+        target = datetime(2069, 11, 18, tzinfo=timezone.utc)
+        self.assertEqual(retry_after_seconds("Monday, 18-Nov-69 00:00:00 GMT", NOW),
+                         int((target - NOW).total_seconds()))
+        past_pivot = "Thursday, 03-Dec-76 00:00:00 GMT"
+        self.assertEqual(retry_after_seconds(past_pivot, NOW), 0)
+
+    def test_malformed_retry_after_falls_back_to_ttl(self):
+        for value in (None, "", "-1", "1.5", "１２", "1" * 12, " " * 129,
+                      "Tue, 32 Dec 2026 00:15:00 GMT", "Tue, 01 Dec 2026 00:15:00 EST",
+                      "Tue, 01 Dec 2026 00:15:00 GMT junk", "120\r\n", "120, 121"):
+            with self.subTest(value=value):
+                self.assertEqual(retry_after_seconds(value, NOW), TTL)
+
+    def test_http_date_throttle_uses_monotonic_hold_and_expires_snapshot(self):
+        clock, wall = [0], [NOW]
+        cache = Cache(lambda: snapshot(transport([row("family-a-old")]), NOW),
+                      lambda: clock[0])
+        app = make_app(cache)
+        self.assertEqual(request(app)["status"], "200 OK")
+        self.assertEqual(request(app, "/readyz")["status"], "200 OK")
+        clock[0] = TTL
+        cache.collector = snapshot
+
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return wall[0].astimezone(tz)
+
+        headers, body = Message(), BytesIO(b"")
+        headers["Retry-After"] = format_datetime(NOW + timedelta(seconds=120), usegmt=True)
+        error = HTTPError(URL, 429, "rate limited", headers, body)
+
+        class Response:
+            status = 200
+            headers = Message()
+            headers["Content-Type"] = "application/json"
+
+            def __init__(self):
+                self.chunks = iter([json.dumps([row("family-a-new")]).encode(), b""])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def read1(self, _):
+                return next(self.chunks)
+
+        # Exercise the actual worker, HTTPError parser, cache, and WSGI contract.
+        with patch("python_heatmap.build_opener") as opener, \
+                patch("python_heatmap.datetime", FixedDatetime):
+            opener.return_value.open.side_effect = [error, Response()]
+            first = request(app, "/api/snapshot")
+            self.assertEqual(first["status"], "503 Service Unavailable")
+            evidence = json.loads(first["body"])
+            self.assertEqual(evidence["state"], "UNKNOWN")
+            self.assertEqual(evidence["reason"], "HTTP_429")
+            self.assertIsNone(evidence["counts"])
+            self.assertTrue(body.closed)
+            self.assertEqual(cache.until, TTL * 2)
+            self.assertEqual(cache.retry_at, TTL + 120)
+            self.assertEqual(opener.return_value.open.call_count, 1)
+            clock[0] = TTL * 2 - 0.001
+            self.assertEqual(json.loads(request(app, "/api/snapshot")["body"])["reason"], "HTTP_429")
+            clock[0] = TTL * 2
+            wall[0] = NOW + timedelta(days=1)
+            expired = request(app, "/api/snapshot")
+            self.assertEqual(expired["status"], "503 Service Unavailable")
+            self.assertEqual(json.loads(expired["body"]), {"state": "UNKNOWN", "reason": "NO_FRESH_SNAPSHOT"})
+            self.assertNotIn(b"family-a-old", request(app)["body"])
+            self.assertEqual(request(app, "/readyz")["status"], "503 Service Unavailable")
+            clock[0] = TTL + 119.999
+            wall[0] = NOW - timedelta(seconds=30)
+            self.assertEqual(request(app, "/api/snapshot")["status"], "503 Service Unavailable")
+            self.assertEqual(opener.return_value.open.call_count, 1)
+            clock[0] = TTL + 120
+            wall[0] = NOW + timedelta(days=1)
+            recovered = request(app, "/api/snapshot")
+            self.assertEqual(recovered["status"], "200 OK")
+            self.assertEqual(json.loads(recovered["body"])["counts"]["observed"], 1)
+            self.assertEqual(request(app, "/readyz")["status"], "200 OK")
+            self.assertEqual(opener.return_value.open.call_count, 2)
+
+
 class SnapshotTest(unittest.TestCase):
     def test_two_pages_utc_and_digest(self):
         calls = []
@@ -283,8 +386,12 @@ class SnapshotTest(unittest.TestCase):
             raise Unavailable("HTTP_429",120)
         cache=Cache(lambda: snapshot(stopped,NOW),lambda:clock[0])
         self.assertEqual(cache.get()["reason"],"HTTP_429")
-        clock[0]=119
+        clock[0]=59.999
         self.assertEqual(cache.get()["state"],"UNKNOWN")
+        clock[0]=60
+        self.assertIsNone(cache.get())
+        clock[0]=119
+        self.assertIsNone(cache.get())
         self.assertEqual(len(calls),1)
         clock[0]=120
         self.assertIsNone(cache.get(refresh=False))
