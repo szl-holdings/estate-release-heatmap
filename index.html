@@ -35,17 +35,36 @@
   .stats { display:flex; flex-wrap:wrap; gap:18px; margin:0 0 14px; }
   .stat b { font-size:18px; font-family:ui-monospace,monospace; color:var(--txt); }
   .stat { font-size:11px; color:var(--dim); }
+
+  /* Responsive presentation only; no model-count or receipt logic changes. */
+  body { padding:clamp(12px, 2vw, 32px); }
+  .wrap { max-width:1600px; min-width:0; }
+  .panel { padding:clamp(10px, 2vw, 20px); overflow:visible; min-width:0; }
+  #heat { max-width:100%; overflow-x:auto; overscroll-behavior-inline:contain; padding:4px; border:1px solid var(--line); border-radius:8px; }
+  #heat:focus-visible { outline:2px solid var(--ac2); outline-offset:2px; }
+  table { min-width:max-content; }
+  th,td { font-size:12px; }
+  button.c { min-width:44px; min-height:44px; }
+  .grid-legend { flex-wrap:wrap; justify-content:flex-start; }
+  #detail { overflow-wrap:anywhere; }
+  #detail a { max-width:100%; overflow-wrap:anywhere; min-height:44px; padding:8px 0; }
+  .stats { gap:12px; }
+  .sub,.foot { font-size:14px; line-height:1.6; overflow-wrap:anywhere; }
+  @media(max-width:600px) { h1 { font-size:20px; } .fam { max-width:140px; white-space:normal; overflow-wrap:anywhere; } }
+  @media(prefers-reduced-motion:reduce) { * { scroll-behavior:auto !important; } }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>SZL Holdings <span>Estate Release Heatmap</span></h1>
   <div class="sub">Observed public SZLHOLDINGS model creation dates, live from the Hub. Up to 24 families over the latest 18 UTC months. Unavailable data is reported without fabricating cells.</div>
+  <p id="loading" class="sub" role="status">Loading the public listing…</p>
   <div id="err" class="err" role="alert"></div>
   <div class="panel" id="panel" style="display:none">
     <div class="stats" id="stats"></div>
     <p id="coverage" class="sub" role="status"></p>
-    <div id="heat"></div>
+    <p class="sub" id="heat-help">Scroll the heatmap horizontally to see additional months. Select a numbered cell to inspect releases.</p>
+    <div id="heat" tabindex="0" role="region" aria-label="Scrollable model release heatmap" aria-describedby="heat-help"></div>
     <div class="grid-legend">less <span class="cell l0"></span><span class="cell l1"></span><span class="cell l2"></span><span class="cell l3"></span><span class="cell l4"></span> more</div>
     <div id="detail" aria-live="polite">Select a cell to list that month's observed releases.</div>
   </div>
@@ -169,7 +188,10 @@
     });
   } catch (error){
     fail(error.name === 'AbortError' ? 'Hub request timed out' : (error.message || 'Hub request unavailable'));
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+    document.getElementById('loading').style.display = 'none';
+  }
 })();
 </script>
 </body>
