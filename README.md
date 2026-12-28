@@ -11,11 +11,24 @@ short_description: SZL Holdings model release heatmap, live from the Hub
 
 # Estate Release Heatmap
 
-A GitHub-contribution-style heatmap of every SZLHOLDINGS model release, per family and month, rendered in the browser from the live Hugging Face Hub API. Pattern credit: model-release-heatmap lineage (cfahlgren1), rebuilt estate-native: fail-closed (visible error state, never fabricated cells), no fake numbers.
+A GitHub-contribution-style heatmap of observed public SZLHOLDINGS model creation dates, per family and UTC month, rendered in the browser from a bounded Hugging Face Hub API listing. Pattern credit: model-release-heatmap lineage (cfahlgren1), rebuilt estate-native: fail-closed (visible error state, never fabricated cells), no fake numbers.
 
-- Data source: live https://huggingface.co/api/models?author=SZLHOLDINGS (client-side, no server, no stale cache)
-- Rows: model families (first two name tokens), top 24 by release count; columns: last 18 months
-- Click a cell to list that month's releases; click a model to open its card
+- Data source: live public `/api/models?author=SZLHOLDINGS&full=true&limit=1000` on huggingface.co (client-side, no server, no credentials or stale cache)
+- Rows: model families (first two name tokens), top 24 by known creation dates inside the last 18 UTC calendar months, including the current month
+- Select a cell with the pointer or keyboard to list those observed model records; select a model to open its card.
+- The summary partitions returned records into shown releases, earlier releases, unknown dates (missing, malformed or after observation), and releases in other families. The browser refuses a listing at the cap or with visible Link pagination. A CORS-hidden continuation cannot be independently ruled out, so the UI labels counts as observations of returned records.
+
+A parallel standard-library Python backend and server-rendered heatmap is available for local verification. See [Python heatmap](docs/python-heatmap.md). The static Space remains unchanged in its deployment configuration.
+
+## Verify offline
+
+Use Node 24.
+
+```sh
+TZ=UTC node --test tests/heatmap.test.cjs
+TZ=America/New_York node --test tests/heatmap.test.cjs
+TZ=Pacific/Kiritimati node --test tests/heatmap.test.cjs
+```
 
 Doctrine: receipts-first, fail-closed. Display only; authoritative records live in the estate wave-logs. Built LAP149 (2026-12-08), Fahlgren deep-study lap. Source mirrored to GitHub szl-holdings/szl-brand.
 
