@@ -23,6 +23,7 @@ MONTHS = 18
 FAMILIES = 24
 MODEL_ID = re.compile(r"SZLHOLDINGS/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})\Z")
+_FETCH_SLOT = threading.Lock()
 
 
 class Unavailable(Exception):
@@ -68,12 +69,59 @@ def reject_constant(_token):
 
 
 def fetch(url, timeout):
-    """Fixed-origin unauthenticated GET. No caller-provided endpoint or redirect."""
+    """Fixed-origin GET with a caller-side elapsed-time deadline.
+
+    urllib's socket timeout is not a total deadline (DNS and individual
+    reads can run longer). An expired worker cannot publish a result or
+    spawn further workers. Keep the single slot until its I/O unwinds.
+    """
     url = checked_url(url)
     deadline = time.monotonic() + timeout
+    if timeout <= 0:
+        raise Unavailable("TIME_BUDGET")
+    if not _FETCH_SLOT.acquire(blocking=False):
+        raise Unavailable("UPSTREAM_BUSY")
+
+    outcome = []
+
+    def run():
+        try:
+            outcome.append((True, _fetch_blocking(url, deadline)))
+        except Exception as error:
+            outcome.append((False, error))
+        finally:
+            _FETCH_SLOT.release()
+
+    worker = threading.Thread(target=run, daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        _FETCH_SLOT.release()
+        raise Unavailable("TRANSPORT_OR_JSON_ERROR") from None
+    worker.join(max(0, deadline - time.monotonic()))
+    if worker.is_alive() or time.monotonic() >= deadline:
+        raise Unavailable("TIME_BUDGET")
+    if not outcome:
+        raise Unavailable("TRANSPORT_OR_JSON_ERROR")
+    success, value = outcome[0]
+    if not success:
+        raise value
+    return value
+
+
+def _fetch_blocking(url, deadline):
+    """Run the socket operation in the single bounded worker."""
     request = Request(url, headers={"Accept": "application/json", "User-Agent": "SZL-Release-Heatmap/1"})
     try:
-        with build_opener(ProxyHandler(), NoRedirect()).open(request, timeout=timeout) as response:
+        if time.monotonic() >= deadline:
+            raise Unavailable("TIME_BUDGET")
+        opener = build_opener(ProxyHandler(), NoRedirect())
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Unavailable("TIME_BUDGET")
+        with opener.open(request, timeout=remaining) as response:
+            if time.monotonic() >= deadline:
+                raise Unavailable("TIME_BUDGET")
             if response.status != 200 or response.headers.get_content_type() != "application/json":
                 raise Unavailable("INVALID_HTTP_OR_MIME")
             raw = bytearray()
@@ -81,6 +129,8 @@ def fetch(url, timeout):
                 if time.monotonic() >= deadline:
                     raise Unavailable("TIME_BUDGET")
                 chunk = response.read1(min(65536, MAX_BYTES + 1 - len(raw)))
+                if time.monotonic() >= deadline:
+                    raise Unavailable("TIME_BUDGET")
                 raw.extend(chunk)
                 if len(raw) > MAX_BYTES:
                     raise Unavailable("BODY_LIMIT")
@@ -89,9 +139,10 @@ def fetch(url, timeout):
                     return (json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys,
                                        parse_constant=reject_constant), ",".join(links))
     except HTTPError as error:
-        retry = error.headers.get("Retry-After", "")
-        delay = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) < 12 else TTL
-        raise Unavailable(f"HTTP_{error.code}", delay) from None
+        with error:
+            retry = error.headers.get("Retry-After", "")
+            delay = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) < 12 else TTL
+            raise Unavailable(f"HTTP_{error.code}", delay) from None
     except (URLError, TimeoutError, OSError, UnicodeError, ValueError, RecursionError):
         raise Unavailable("TRANSPORT_OR_JSON_ERROR") from None
 
@@ -129,6 +180,8 @@ def collect(transport, deadline):
             raise Unavailable("PAGINATION_LOOP")
         seen_urls.add(url)
         payload, header = transport(url, min(8, remaining))
+        if time.monotonic() >= deadline:
+            raise Unavailable("TIME_BUDGET")
         if not isinstance(payload, list) or len(payload) > PAGE_SIZE:
             raise Unavailable("INVALID_PAGE")
         for row in payload:
@@ -138,6 +191,8 @@ def collect(transport, deadline):
             rows[rid] = row.get("createdAt")
         url = next_url(header)
         if url is None:
+            if time.monotonic() >= deadline:
+                raise Unavailable("TIME_BUDGET")
             return rows, page
         if not payload:
             raise Unavailable("EMPTY_PAGE_WITH_CURSOR")

@@ -2,14 +2,18 @@ import json
 import threading
 import unittest
 from datetime import datetime, timezone, timedelta
+from email.message import Message
 from hashlib import sha256
+from io import BytesIO
+from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import urlopen
 from wsgiref.simple_server import make_server
 from wsgiref.util import setup_testing_defaults
 
-from python_heatmap import (Cache, ORG, PARAMS, TTL, Unavailable, canonical,
-                            checked_url, make_app, next_url, parse_date, snapshot)
+from python_heatmap import (Cache, ORG, PARAMS, TTL, URL, Unavailable, canonical,
+                            checked_url, collect, fetch, make_app, next_url, parse_date, snapshot)
 
 NOW = datetime(2026, 12, 1, 0, 15, tzinfo=timezone.utc)
 BASE = "https://huggingface.co/api/models?"
@@ -37,6 +41,150 @@ def request(app, path="/", method="GET", query=""):
         observed.update(status=status, headers=dict(headers))
     observed["body"] = b"".join(app(env, start))
     return observed
+
+
+class FetchDeadlineTest(unittest.TestCase):
+    def test_final_blocking_read_expires_and_does_not_spawn_second_worker(self):
+        # A complete JSON prefix followed by a stalled EOF read. Wait on
+        # events rather than assuming that either thread is scheduled first.
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+        outcome, workers, requests = [], [], []
+
+        class Response:
+            status = 200
+            headers = Message()
+            headers["Content-Type"] = "application/json"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                closed.set()
+
+            def read1(self, _):
+                if not workers:
+                    workers.append(threading.current_thread())
+                    return b'[]'
+                entered.set()
+                release.wait(10)
+                return b''
+
+        class Opener:
+            def open(self, *_args, **_kwargs):
+                requests.append(1)
+                if len(requests) != 1:
+                    raise AssertionError("second network request while first worker is blocked")
+                return Response()
+
+        clock = [0]
+        cache = Cache(lambda: snapshot(transport([row("family-a-old")]), NOW), lambda: clock[0])
+        self.assertEqual(cache.get()["state"], "OBSERVED")
+        clock[0] = TTL
+        cache.collector = lambda: snapshot(lambda url, _timeout: fetch(url, 1), NOW)
+        app = make_app(cache)
+
+        def caller():
+            outcome.append(cache.get())
+
+        with patch("python_heatmap.build_opener", return_value=Opener()):
+            thread = threading.Thread(target=caller, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                thread.join(3)
+                self.assertFalse(thread.is_alive(), "caller did not return on its deadline")
+                self.assertEqual(len(outcome), 1)
+                self.assertEqual(outcome[0]["state"], "UNKNOWN")
+                self.assertEqual(outcome[0]["reason"], "TIME_BUDGET")
+                self.assertIsNone(outcome[0]["counts"])
+                self.assertEqual(request(app, "/readyz")["status"], "503 Service Unavailable")
+                home = request(app)
+                self.assertEqual(home["status"], "503 Service Unavailable")
+                self.assertNotIn(b"family-a-old", home["body"])
+                self.assertFalse(closed.is_set(), "the fixture did not stall until release")
+                with self.assertRaisesRegex(Unavailable, "UPSTREAM_BUSY"):
+                    fetch(URL, 1)
+                self.assertEqual(requests, [1])
+            finally:
+                release.set()
+                thread.join(3)
+                for worker in workers:
+                    worker.join(3)
+            self.assertTrue(closed.is_set())
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+
+        # Late output cannot replace the cached failure. The slot is reusable
+        # after expiry, when a new, independently complete fetch can refresh.
+        self.assertIs(cache.get(), outcome[0])
+        clock[0] = 2 * TTL
+        with patch("python_heatmap._fetch_blocking", return_value=([], "")):
+            refreshed = cache.get()
+            self.assertEqual(refreshed["state"], "OBSERVED")
+            self.assertEqual(refreshed["counts"]["observed"], 0)
+            self.assertEqual(request(app, "/readyz")["status"], "200 OK")
+
+    def test_late_final_page_is_not_a_complete_observation(self):
+        clock = [10]
+
+        def late(_url, _timeout):
+            clock[0] = 12
+            return [row("family-a-late")], ""
+
+        with patch("python_heatmap.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(Unavailable, "TIME_BUDGET"):
+                collect(late, 11)
+
+    def test_expired_opener_builder_cannot_start_a_network_request(self):
+        entered, release = threading.Event(), threading.Event()
+        requests, workers, outcome = [], [], []
+
+        class Opener:
+            def open(self, *_args, **_kwargs):
+                requests.append(1)
+                raise AssertionError("expired builder started a request")
+
+        def delayed_builder(*_args):
+            workers.append(threading.current_thread())
+            entered.set()
+            release.wait(10)
+            return Opener()
+
+        def caller():
+            try:
+                outcome.append(fetch(URL, 1))
+            except Unavailable as error:
+                outcome.append(error.reason)
+
+        with patch("python_heatmap.build_opener", side_effect=delayed_builder):
+            thread = threading.Thread(target=caller, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                thread.join(3)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(outcome, ["TIME_BUDGET"])
+            finally:
+                release.set()
+                thread.join(3)
+                for worker in workers:
+                    worker.join(3)
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+            self.assertEqual(requests, [])
+
+    def test_worker_preserves_http_retry_cooldown_and_closes_error_body(self):
+        headers, body = Message(), BytesIO(b"")
+        headers["Retry-After"] = "120"
+        error = HTTPError(URL, 429, "Too Many Requests", headers, body)
+
+        class Opener:
+            def open(self, *_args, **_kwargs):
+                raise error
+
+        with patch("python_heatmap.build_opener", return_value=Opener()):
+            with self.assertRaisesRegex(Unavailable, "HTTP_429") as result:
+                fetch(URL, 2)
+            self.assertEqual(result.exception.retry_after, 120)
+            self.assertTrue(body.closed)
 
 
 class SnapshotTest(unittest.TestCase):
