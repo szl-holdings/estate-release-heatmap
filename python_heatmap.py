@@ -1,8 +1,10 @@
 """Public, read-only release heatmap for local Python WSGI verification."""
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from html import escape
 import json
+import math
 import re
 import threading
 import time
@@ -23,6 +25,15 @@ MONTHS = 18
 FAMILIES = 24
 MODEL_ID = re.compile(r"SZLHOLDINGS/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})\Z")
+_DAY = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+_LONG_DAY = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+_TIME = r"[0-9]{2}:[0-9]{2}:[0-9]{2}"
+HTTP_DATE = re.compile(
+    rf"(?:{_DAY}, [0-9]{{2}} {_MONTH} [0-9]{{4}} {_TIME} GMT|"
+    rf"{_LONG_DAY}, [0-9]{{2}}-{_MONTH}-(?P<year2>[0-9]{{2}}) {_TIME} GMT|"
+    rf"(?P<asctime>{_DAY} {_MONTH} (?:[0-9]{{2}}| [0-9]) {_TIME} [0-9]{{4}}))"
+)
 _FETCH_SLOT = threading.Lock()
 
 
@@ -66,6 +77,42 @@ def unique_keys(pairs):
 
 def reject_constant(_token):
     raise ValueError("non-finite JSON number")
+
+
+def retry_after_seconds(value, now=None):
+    """Convert a bounded Retry-After value to a nonnegative relative hold."""
+    if not isinstance(value, str) or not value.isascii() or len(value) > 128:
+        return TTL
+    value = value.strip(" \t")
+    if value.isdecimal() and len(value) < 12:
+        return int(value)
+    match = HTTP_DATE.fullmatch(value)
+    if not match:
+        return TTL
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    try:
+        if match.group("year2") is not None:
+            # RFC 850 uses the latest matching year no more than 50 years ahead.
+            # Parse using a leap year first; choose the century relative to now.
+            start, end = match.span("year2")
+            date = parsedate_to_datetime(value[:start] + "2000" + value[end:])
+            year = current.year // 100 * 100 + int(match.group("year2"))
+            tail = (date.month, date.day, date.hour, date.minute, date.second)
+            upper = (current.year + 50, current.month, current.day,
+                     current.hour, current.minute, current.second)
+            if (year + 100, *tail) <= upper:
+                year += 100
+            elif (year, *tail) > upper:
+                year -= 100
+            date = date.replace(year=year)
+        else:
+            date = parsedate_to_datetime(value)
+        if match.group("asctime") is not None:
+            date = date.replace(tzinfo=timezone.utc)
+        # Round up: never allow a fractional-second hold to expire early.
+        return max(0, math.ceil((date - current).total_seconds()))
+    except (ValueError, TypeError, OverflowError):
+        return TTL
 
 
 def fetch(url, timeout):
@@ -141,7 +188,7 @@ def _fetch_blocking(url, deadline):
     except HTTPError as error:
         with error:
             retry = error.headers.get("Retry-After", "")
-            delay = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) < 12 else TTL
+            delay = retry_after_seconds(retry)
             raise Unavailable(f"HTTP_{error.code}", delay) from None
     except (URLError, TimeoutError, OSError, UnicodeError, ValueError, RecursionError):
         raise Unavailable("TRANSPORT_OR_JSON_ERROR") from None
@@ -268,21 +315,29 @@ def snapshot(transport=fetch, now=None):
 
 
 class Cache:
-    """One refresh per process per expiry. Expired success is never served."""
+    """Keep local snapshot expiry independent from the upstream retry hold."""
     def __init__(self, collector=snapshot, clock=time.monotonic):
         self.collector, self.clock = collector, clock
         self.lock, self.value, self.until = threading.Lock(), None, 0
+        self.retry_at = 0
 
     def get(self, refresh=True):
-        if self.value is not None and self.clock() < self.until:
+        now = self.clock()
+        if self.value is not None and now < self.until:
             return self.value
-        if not refresh or not self.lock.acquire(blocking=False):
+        if not refresh or now < self.retry_at or not self.lock.acquire(blocking=False):
             return None
         try:
-            if self.value is not None and self.clock() < self.until:
+            now = self.clock()
+            if self.value is not None and now < self.until:
                 return self.value
+            if now < self.retry_at:
+                return None
             value, retry = self.collector()
-            self.value, self.until = value, self.clock() + max(TTL, retry)
+            finished = self.clock()
+            self.value = value
+            self.until = finished + TTL
+            self.retry_at = finished + max(TTL, retry)
             return value
         finally:
             self.lock.release()
