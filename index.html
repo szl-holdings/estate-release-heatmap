@@ -20,14 +20,19 @@
   td,th { font-size:11px; }
   .fam { color:var(--dim); text-align:right; padding-right:10px; white-space:nowrap; font-family:ui-monospace,monospace; }
   .mon { color:var(--dim); font-size:10px; }
-  td.c { cursor:pointer; }
-  td.c:hover { outline:1px solid var(--ac2); }
+  button.c { cursor:pointer; min-width:30px; min-height:28px; padding:4px; border:0; border-radius:3px; font:inherit; color:var(--txt); background:#161f2c; }
+  button.c.l1,button.c.l2,button.c.l3,button.c.l4 { background:#3447a0; color:#fff; }
+  button.c.l2 { background:#3d4fd1; }
+  button.c.l3 { background:#4a40c0; }
+  button.c.l4 { background:#6040ba; }
+  button.c:hover,button.c:focus-visible { outline:2px solid var(--ac2); }
+  caption { text-align:left; font-size:12px; margin-bottom:8px; color:var(--dim); }
   .err { border:1px solid #ef4444; background:#2a1215; color:#fca5a5; border-radius:10px; padding:14px; font-size:13px; display:none; }
   .foot { margin-top:18px; color:var(--dim); font-size:11px; line-height:1.6; }
   .foot a { color:var(--ac2); text-decoration:none; }
   #detail { margin-top:14px; font-size:12px; color:var(--dim); }
   #detail a { color:var(--txt); text-decoration:none; border-bottom:1px dotted var(--ac); margin-right:10px; display:inline-block; margin-top:4px; }
-  .stats { display:flex; gap:18px; margin:0 0 14px; }
+  .stats { display:flex; flex-wrap:wrap; gap:18px; margin:0 0 14px; }
   .stat b { font-size:18px; font-family:ui-monospace,monospace; color:var(--txt); }
   .stat { font-size:11px; color:var(--dim); }
 </style>
@@ -35,13 +40,14 @@
 <body>
 <div class="wrap">
   <h1>SZL Holdings <span>Estate Release Heatmap</span></h1>
-  <div class="sub">Every SZLHOLDINGS model release, live from the Hub. One row per family, one column per month. Fail-closed: if the Hub is unreachable, this page says so instead of drawing fake cells.</div>
-  <div id="err" class="err"></div>
+  <div class="sub">Observed public SZLHOLDINGS model creation dates, live from the Hub. Up to 24 families over the latest 18 UTC months. Unavailable data is reported without fabricating cells.</div>
+  <div id="err" class="err" role="alert"></div>
   <div class="panel" id="panel" style="display:none">
     <div class="stats" id="stats"></div>
+    <p id="coverage" class="sub" role="status"></p>
     <div id="heat"></div>
     <div class="grid-legend">less <span class="cell l0"></span><span class="cell l1"></span><span class="cell l2"></span><span class="cell l3"></span><span class="cell l4"></span> more</div>
-    <div id="detail">Click a cell to list that month's releases.</div>
+    <div id="detail" aria-live="polite">Select a cell to list that month's observed releases.</div>
   </div>
   <div class="foot">
     Doctrine: receipts-first, fail-closed, no fabricated green. Display only; authoritative records live in the estate
@@ -50,58 +56,120 @@
   </div>
 </div>
 <script>
-(function(){
-  const MONTHS = 18, FAMS = 24;
+(async function(){
+  const MONTHS = 18, FAMS = 24, LIMIT = 1000;
+  const MODEL_ID = /^SZLHOLDINGS\/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/;
   const err = document.getElementById('err'), panel = document.getElementById('panel');
-  function fail(m){ err.textContent = 'FAIL-CLOSED: ' + m; err.style.display = 'block'; }
-  function months(){ const a=[]; const d=new Date(); d.setDate(1); for(let i=MONTHS-1;i>=0;i--){ const x=new Date(d.getFullYear(), d.getMonth()-i, 1); a.push(x); } return a; }
-  function key(d){ return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0'); }
-  function famOf(id){ const n = id.replace('SZLHOLDINGS/',''); const p = n.split('-'); return p.length >= 2 ? (p[0]+'-'+p[1]).toUpperCase() : p[0].toUpperCase(); }
-  fetch('https://huggingface.co/api/models?author=SZLHOLDINGS&limit=1000')
-    .then(r => { if(!r.ok) throw new Error('Hub API HTTP ' + r.status); return r.json(); })
-    .then(models => {
-      if(!Array.isArray(models) || models.length === 0) throw new Error('zero models returned');
-      const ms = months();
-      const per = {};
-      models.forEach(m => {
-        if(!m.createdAt) return;
-        const d = new Date(m.createdAt); const k = key(d);
-        const f = famOf(m.id || m.modelId);
-        per[f] = per[f] || {}; per[f][k] = per[f][k] || []; per[f][k].push(m);
-      });
-      const fams = Object.keys(per).sort((a,b)=>{
-        const ca = Object.values(per[a]).reduce(function(s,x){return s+x.length;},0);
-        const cb = Object.values(per[b]).reduce(function(s,x){return s+x.length;},0);
-        return cb - ca;
-      }).slice(0, FAMS);
-      document.getElementById('stats').innerHTML =
-        '<div class="stat"><b>' + models.length + '</b> models live</div>' +
-        '<div class="stat"><b>' + fams.length + '</b> families shown</div>' +
-        '<div class="stat"><b>' + MONTHS + '</b> month window</div>';
-      let h = '<table><tr><th></th>' + ms.map(function(m){ return '<th class="mon">' + m.toLocaleString('en',{month:'short'}) + '</th>'; }).join('') + '</tr>';
-      fams.forEach(function(f) {
-        h += '<tr><td class="fam">' + f + '</td>';
-        ms.forEach(function(m) {
-          const k = key(m); const n = (per[f][k] || []).length;
-          const lvl = n === 0 ? 0 : n === 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 3 : 4;
-          h += '<td class="c" data-f="' + f + '" data-k="' + k + '" title="' + f + ' ' + k + ' ' + n + ' release(s)"><span class="cell l' + lvl + '"></span></td>';
-        });
-        h += '</tr>';
-      });
-      h += '</table>';
-      document.getElementById('heat').innerHTML = h;
+  function fail(message){
+    panel.style.display = 'none';
+    err.textContent = 'FAIL-CLOSED: ' + message;
+    err.style.display = 'block';
+  }
+  function key(d){ return d.getUTCFullYear() + '-' + String(d.getUTCMonth()+1).padStart(2,'0'); }
+  function months(now){
+    return Array.from({length: MONTHS}, (_, i) =>
+      new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - MONTHS + 1 + i, 1)));
+  }
+  function modelId(row){
+    if (!row || typeof row !== 'object' || Array.isArray(row) || row.private !== false)
+      throw new Error('invalid public model record');
+    const id = row.id ?? row.modelId;
+    if (typeof id !== 'string' || id.match(MODEL_ID)?.[0] !== id ||
+        (row.id != null && row.modelId != null && row.id !== row.modelId))
+      throw new Error('invalid public model identity');
+    return id;
+  }
+  // Require an explicit offset and a real calendar date before classifying.
+  function createdAt(value, now){
+    if (typeof value !== 'string' || value.length > 64) return null;
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
+    if (!match || match[0] !== value) return null;
+    const [,y,m,d,h,min,s] = match.map(Number);
+    if (y < 100 || m < 1 || m > 12 || d < 1 || h > 23 || min > 59 || s > 59 ||
+        d > new Date(Date.UTC(y,m,0)).getUTCDate()) return null;
+    const instant = new Date(value);
+    return Number.isFinite(instant.valueOf()) && instant <= now ? instant : null;
+  }
+  function famOf(id){
+    return id.slice('SZLHOLDINGS/'.length).split('-').slice(0,2).join('-').toUpperCase();
+  }
+  function classify(models, now){
+    const ms = months(now), keys = new Set(ms.map(key)), seen = new Set(), per = new Map();
+    let unknown = 0, earlier = 0;
+    for (const row of models){
+      const id = modelId(row);
+      if (seen.has(id)) throw new Error('duplicate public model identity');
+      seen.add(id);
+      const instant = createdAt(row.createdAt, now);
+      if (instant === null) { unknown++; continue; }
+      const k = key(instant);
+      if (!keys.has(k)) { earlier++; continue; }
+      const f = famOf(id);
+      if (!per.has(f)) per.set(f, new Map());
+      const cells = per.get(f);
+      if (!cells.has(k)) cells.set(k, []);
+      cells.get(k).push(id);
+    }
+    const count = f => [...per.get(f).values()].reduce((sum, cell) => sum + cell.length, 0);
+    const fams = [...per.keys()].sort((a,b) => count(b) - count(a) || (a < b ? -1 : a > b ? 1 : 0)).slice(0, FAMS);
+    const visible = fams.reduce((sum, f) => sum + count(f), 0);
+    const omitted = models.length - visible - earlier - unknown;
+    return {ms, per, fams, visible, earlier, unknown, omitted};
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch('https://huggingface.co/api/models?author=SZLHOLDINGS&full=true&limit='+LIMIT,
+      {signal:controller.signal, credentials:'omit', redirect:'error', cache:'no-store'});
+    if (!response.ok) throw new Error('Hub API HTTP ' + response.status);
+    const models = await response.json();
+    if (!Array.isArray(models) || models.length >= LIMIT || response.headers.get('Link'))
+      throw new Error('bounded public listing unavailable or incomplete');
+    const now = new Date();
+    const {ms, per, fams, visible, earlier, unknown, omitted} = classify(models, now);
+    const stat = (n,label) => '<div class="stat"><b>' + n + '</b> ' + label + '</div>';
+    document.getElementById('stats').innerHTML =
+      stat(models.length,'public model records observed') + stat(visible,'releases shown') +
+      stat(earlier,'earlier releases') + stat(unknown,'unknown release dates') +
+      stat(omitted,'releases in other families') + stat(fams.length,'families shown') +
+      stat(MONTHS,'month window (UTC)');
+    document.getElementById('coverage').textContent =
+      'Public listing observed ' + now.toISOString() + '. Counts cover the returned records. ' +
+      'Unknown dates include missing, invalid and future timestamps. The listing is not an atomic or authenticated inventory.';
+    if (fams.length === 0){
+      document.getElementById('heat').textContent = 'No observed model records with a known release date in this window.';
       panel.style.display = 'block';
-      document.getElementById('heat').addEventListener('click', function(e) {
-        const td = e.target.closest('td.c'); if(!td) return;
-        const f = td.dataset.f, k = td.dataset.k;
-        const list = (per[f][k] || []);
-        document.getElementById('detail').innerHTML = list.length === 0
-          ? '<b>' + f + ' ' + k + '</b>: no releases.'
-          : '<b>' + f + ' ' + k + '</b> (' + list.length + '):<br>' + list.map(function(m){
-              return '<a href="https://huggingface.co/' + (m.id || m.modelId) + '" target="_blank" rel="noopener">' + (m.id || m.modelId) + '</a>'; }).join('');
+      return;
+    }
+    // Model IDs are validated above and all family/month labels are derived from
+    // those validated IDs and UTC calendar fields.
+    let h = '<table><caption>Observed releases by UTC creation month</caption><thead><tr><th scope="col">Family</th>' +
+      ms.map(m => '<th scope="col" class="mon">'+key(m)+'</th>').join('') + '</tr></thead><tbody>';
+    fams.forEach(f => {
+      h += '<tr><th scope="row" class="fam">'+f+'</th>';
+      ms.forEach(m => {
+        const k = key(m), n = (per.get(f).get(k) || []).length;
+        const lvl = n === 0 ? 0 : n === 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 3 : 4;
+        h += '<td><button type="button" class="c l'+lvl+'" data-f="'+f+'" data-k="'+k+'" title="'+f+' '+k+' '+n+
+          ' release(s)" aria-label="'+f+' '+k+' '+n+' release(s)">'+n+'</button></td>';
       });
-    })
-    .catch(function(e){ fail(e.message); });
+      h += '</tr>';
+    });
+    document.getElementById('heat').innerHTML = h + '</tbody></table>';
+    panel.style.display = 'block';
+    document.getElementById('heat').addEventListener('click', e => {
+      const button = e.target.closest('button.c'); if (!button) return;
+      const {f,k} = button.dataset;
+      if (!per.has(f) || !ms.some(m => key(m) === k)) return;
+      const list = per.get(f).get(k) || [];
+      document.getElementById('detail').innerHTML = list.length === 0
+        ? '<b>'+f+' '+k+'</b>: no observed releases.'
+        : '<b>'+f+' '+k+'</b> ('+list.length+'):<br>' + list.map(id =>
+            '<a href="https://huggingface.co/'+id+'" target="_blank" rel="noopener noreferrer">'+id+'</a>').join('');
+    });
+  } catch (error){
+    fail(error.name === 'AbortError' ? 'Hub request timed out' : (error.message || 'Hub request unavailable'));
+  } finally { clearTimeout(timer); }
 })();
 </script>
 </body>
