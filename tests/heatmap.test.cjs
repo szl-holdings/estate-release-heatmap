@@ -124,3 +124,35 @@ test('selected model information uses the time bin in the accessible button', as
   assert.match(node('detail').innerHTML,/https:\/\/huggingface\.co\/SZLHOLDINGS\/family-a-one/);
   assert.doesNotMatch(node('detail').innerHTML,/family-a-two/);
 });
+
+test('the page reflows on narrow screens and the heatmap scrolls in a labelled keyboard region', () => {
+  assert.match(html, /<meta name="viewport" content="width=device-width, initial-scale=1"\/>/);
+  const region = html.match(/<div id="heat"[^>]*>/)[0];
+  assert.match(region, /tabindex="0"/);
+  assert.match(region, /role="region"/);
+  assert.match(region, /aria-label="[^"]+"/);
+  const help = region.match(/aria-describedby="([^"]+)"/)[1];
+  assert.ok(html.includes('id="' + help + '"'));
+  assert.match(html, /#heat \{[^}]*max-width:100%;[^}]*overflow-x:auto;/);
+  assert.match(html, /#heat:focus-visible \{[^}]*outline:2px/);
+  assert.match(html, /button\.c \{ min-width:44px; min-height:44px; \}/);
+  assert.match(html, /prefers-reduced-motion:reduce/);
+});
+
+test('a loading state is shown first and removed after success, an empty listing or failure', async () => {
+  assert.match(html, /<p id="loading"[^>]*role="status">Loading/);
+  const record = model('family-a-one','2026-12-01T00:10:00Z');
+  for (const [rows,opt] of [[[record],{}], [[],{}], [[record],{ok:false}]]) {
+    const {node} = await page(rows,opt);
+    assert.equal(node('loading').style.display,'none');
+  }
+});
+
+test('markup in a model identity is refused and never reaches the page', async () => {
+  for (const name of ['<img src=x onerror=alert(1)>', 'a"onfocus="alert(1)', "a'b", 'a&lt;b']) {
+    const {node} = await page([model(name,'2026-12-01T00:10:00Z')]);
+    assert.match(node('err').textContent,/^FAIL-CLOSED:/);
+    assert.equal(node('heat').innerHTML,'');
+    assert.equal(node('stats').innerHTML,'');
+  }
+});
